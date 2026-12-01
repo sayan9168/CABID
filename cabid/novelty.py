@@ -32,7 +32,7 @@ from __future__ import annotations
 import math
 from collections import Counter
 
-from .baseline import novelty_features
+from .baseline import build_profile, novelty_features
 
 #: A two-sample KS statistic above this is treated as a distribution shift. Chosen
 #: so that sampling noise in a few hundred sessions does not fire, while a genuine
@@ -279,10 +279,16 @@ def _middle(values: list[float]) -> float:
 
 def drift(profile: dict, sessions: list[tuple[str, list[dict]]], *,
           threshold: float = DEFAULT_DRIFT_THRESHOLD,
-          novelty_cutoff: float = 0.25) -> dict:
-    """Compare newer benign sessions against a baseline and report what moved.
+          novelty_cutoff: float = 0.25,
+          reference_sessions: list[tuple[str, list[dict]]] | None = None) -> dict:
+    """Compare newer benign sessions against fixed and/or moving references.
 
-    Returns a *proposal*, never a mutated profile: widening a baseline
+    The fixed profile answers whether the fitted model is stale. An optional
+    second, explicitly labelled reference window answers a different question:
+    whether the latest window moved relative to the immediately preceding one.
+    Keeping both prevents an always-moving reference from hiding slow drift.
+
+    Returns *proposals*, never a mutated profile: widening a baseline
     automatically is how novelty detection degrades into a rubber stamp.
     """
     if not isinstance(profile, dict):
@@ -368,9 +374,12 @@ def drift(profile: dict, sessions: list[tuple[str, list[dict]]], *,
             suggestions.append("observed event mix is dominated by "
                                + ", ".join(f"{kind} {share:.0%}" for kind, share in top))
 
-    return {
+    for feature in features:
+        feature["comparison"] = "fixed_baseline"
+    result: dict = {
         "format": "cabid-drift-report/1",
         "drifted": drifted,
+        "comparison_mode": "fixed_baseline",
         "threshold": threshold,
         "rate_divergence_method": rate_method,
         "session_count": len(usable),
@@ -393,7 +402,50 @@ def drift(profile: dict, sessions: list[tuple[str, list[dict]]], *,
             "host whose behaviour changed only in ordering is not detected here.",
             "Requires recent benign-labelled sessions. Unlabelled recent traffic cannot "
             "be used, so drift is detected later than an operator would like.",
-            "A single drift verdict spans the whole supplied window; gradual drift "
-            "spread across many windows may stay under the threshold each time.",
+            "Without --reference, a single verdict spans the whole supplied window; "
+            "gradual drift across windows may stay under the threshold each time.",
         ],
     }
+
+    if reference_sessions is not None:
+        reference_usable = [(name, events) for name, events in reference_sessions if events]
+        if len(reference_usable) < 3:
+            raise NoveltyError(
+                "a reference window needs at least three non-empty benign sessions")
+        try:
+            reference_profile = build_profile(reference_usable, minimum_sessions=3)
+        except ValueError as exc:
+            raise NoveltyError(f"invalid reference window: {exc}") from exc
+        reference = drift(reference_profile, usable, threshold=threshold,
+                          novelty_cutoff=novelty_cutoff)
+        reference_features = reference["features"]
+        for feature in reference_features:
+            feature["comparison"] = "reference_window"
+        result["comparison_mode"] = "fixed_baseline+reference_window"
+        result["reference_window"] = {
+            "session_count": len(reference_usable),
+            "drifted": reference["drifted"],
+            "features": reference_features,
+            "rate_divergence_method": reference["rate_divergence_method"],
+            "classification_flips": reference["classification_flips"],
+            "flip_probability": reference["flip_probability"],
+            "suggestions": reference["suggestions"],
+            "profile_is_temporary": True,
+            "applied": False,
+        }
+        result["features"].extend(reference_features)
+        result["suggestions"].extend(
+            f"reference window: {item}" for item in reference["suggestions"])
+        result["drifted"] = bool(result["features"])
+        if result["drifted"]:
+            result["recommendation"] = (
+                "Review fixed-baseline and reference-window findings separately, then "
+                "refit deliberately with cabid build-baseline if the change is benign. "
+                "Neither reference is updated automatically.")
+        else:
+            result["recommendation"] = (
+                "No drift detected against the fixed baseline or the reference window.")
+        result["limitations"][-1] = (
+            "The reference window must advance deliberately; a moving reference can "
+            "normalise slow change, which is why the fixed-baseline result is retained.")
+    return result

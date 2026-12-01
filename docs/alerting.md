@@ -38,6 +38,10 @@ Four suppression stages apply, in order:
 | Rate limiting | Per-fingerprint, via the same window | `suppressed.duplicate_within_window` |
 | Run budget | At most `--max-per-run` deliveries per invocation (default 20) | `suppressed.run_budget_exhausted` |
 
+The budget and deduplication state are shared across every report in one CLI
+invocation, including dry-run previews; four report files cannot each spend a
+fresh `--max-per-run` budget.
+
 **Every suppression is counted and reported.** A receipt with `sent: 0` and
 `suppressed.duplicate_within_window: 1` tells the operator the channel is quiet
 because the finding is unchanged. Silence caused by filtering looks different from
@@ -115,8 +119,12 @@ night's alerts.
 - **Duplicate suppression is per-process unless state is persisted.** Pass `--state`
   to carry fingerprints between invocations; without it, each run starts fresh and
   every invocation can re-send the same finding.
-- **State is a plain JSON file.** No locking. Two concurrent `cabid alert` runs
-  sharing one state file can race and both deliver. Schedule one notifier per channel.
+- **State is local JSON plus a sidecar lock.** With `--send --state PATH`, CABID
+  holds an exclusive `PATH.lock` across load → delivery → save and atomically
+  replaces the JSON, preventing lost updates between concurrent local notifiers.
+  The lock coordinates CABID processes on one filesystem; it cannot deduplicate
+  independent hosts or non-CABID writers, and NFS locking semantics depend on the
+  filesystem. Dry runs read state but do not write it.
 - **No retry or backoff.** A failed delivery is recorded and dropped; the next run
   re-sends only if the finding changed or the quiet window expired.
 - **No receiver-side acknowledgement.** The receipt says the HTTP call returned 2xx,

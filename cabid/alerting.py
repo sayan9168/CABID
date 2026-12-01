@@ -28,18 +28,21 @@ so the whole module is unit-tested without network access.
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import smtplib
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from email.message import EmailMessage
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import Callable, Iterator, Protocol
 
 ALERT_FORMAT = "cabid-alert-receipt/1"
 
@@ -340,6 +343,7 @@ def send(reports: list[dict], *, channel: str, transport: Transport | None = Non
                 "payload": _payload_for(channel, message),
             })
             state.sent[key] = clock
+            state.total_sent += 1
             receipt["sent"] += 1
             receipt["delivered_fingerprints"].append(key)
             continue
@@ -394,11 +398,53 @@ def _redact_address(address: str | None) -> str:
 
 
 def write_state(state: AlertState, path: str | Path) -> Path:
+    """Atomically replace state so readers never observe a partial JSON file."""
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text(json.dumps(state.to_dict(), indent=2, sort_keys=True) + "\n",
-                           encoding="utf-8")
+    payload = json.dumps(state.to_dict(), indent=2, sort_keys=True) + "\n"
+    temporary: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=destination.parent,
+                prefix=f".{destination.name}.", suffix=".tmp", delete=False) as handle:
+            temporary = handle.name
+            os.chmod(handle.name, 0o600)
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, destination)
+        temporary = None
+    finally:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
     return destination
+
+
+@contextmanager
+def state_transaction(path: str | Path) -> Iterator[AlertState]:
+    """Serialize the complete load → send → save transaction across processes.
+
+    Locking only ``write_state`` is insufficient: two senders can both load the
+    same old state, both deliver, and then overwrite each other's receipt. A
+    stable sidecar lock avoids that race while the state file itself is replaced
+    atomically. The lock is intentionally left in place; unlinking lock files
+    between users reintroduces a classic lock-file race.
+    """
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = destination.with_name(destination.name + ".lock")
+    descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    with os.fdopen(descriptor, "r+", encoding="utf-8") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            state = load_state(destination)
+            yield state
+            write_state(state, destination)
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
 def load_state(path: str | Path) -> AlertState:

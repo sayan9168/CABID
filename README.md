@@ -4,7 +4,7 @@
 
 CABID combines temporal activity, conservative process ancestry checks, and telemetry-class completeness over normalized event streams. It reports insufficient evidence when required event classes are absent.
 
-> Research status: alpha research prototype (v0.9.0). Novelty and real-world detection performance are not established. Scores are heuristics, not probabilities.
+> Research status: alpha research prototype (v0.10.0). Novelty and real-world detection performance are not established. Scores are heuristics, not probabilities.
 
 ## Features
 
@@ -25,7 +25,8 @@ CABID combines temporal activity, conservative process ancestry checks, and tele
 - Multi-source merge with provenance, duplicate counts, and overlap warnings
 - Inclusive time filtering (`--since`/`--until`, ISO-8601 or epoch)
 - Local SQLite run history and run-to-run comparison (`cabid history`)
-- Declarative correlation rules (sequence + count) with a ten-rule built-in pack
+- Declarative correlation rules (sequence + count) with a ten-rule built-in pack,
+  including bounded repeated sequence steps via `min_events`
 - Process-tree reconstruction: depth, cycles, interpreter-spawn and baseline edge drift
 - Chronological investigation timeline export (Markdown, plain text, JSON)
 - Term-by-term score arithmetic with `--explain-score`
@@ -58,17 +59,19 @@ CABID combines temporal activity, conservative process ancestry checks, and tele
   rate limits over benign sessions, with the implied false-positive budget stated
 - **Baseline validation and drift** (`cabid validate-baseline`, `cabid drift-report`):
   two-sample KS, exact binomial flip test, three-state verdict, proposed (never
-  applied) profile updates
+  applied) profile updates, and optional fixed-baseline + reference-window comparison
 - **Fleet view** (`cabid fleet`): rank and compare hosts across reports, with silent
   hosts reported as findings rather than omitted
 - **Alerting** (`cabid alert`): Slack, Discord, email, webhooks; dry-run by default;
-  dedup and rate limiting with every suppression counted
+  dedup and rate limiting with every suppression counted, plus locked/atomic
+  persisted state for concurrent local notifiers
 - **Bounded-memory streaming** (`cabid analyze-stream`): 22.9 MB peak at 1M events
 - **Kernel sensor** (`cabid ebpf`): bpftrace program for process/network/file events
-  with a strict parser and a capability check (program not executed in this repo —
+  with a strict parser and a capability check, plus opt-in BPF-map interval health
+  counters kept separate from detection events (programs not executed in this repo —
   see the docs)
 - **Interactive dashboard tabs**: process graph with search/collapse/tooltips,
-  event-density timeline, name-level filters
+  event-density timeline with multi-type filters, name-level filters
 - **Query language** (`cabid hunt`): validated event filter language with
   `and`/`or`/`not`, glob and numeric comparisons, `in [...]`, rollups, and a
   receipt that says which fields were missing instead of quietly matching nothing
@@ -273,6 +276,7 @@ false-positive budget (1%) is stated rather than discovered in production. See
 ```bash
 cabid validate-baseline baseline.json withheld/*.jsonl
 cabid drift-report baseline.json recent/*.jsonl
+cabid drift-report baseline.json current/*.jsonl --reference previous/*.jsonl
 ```
 
 Both judge the *model*, not the host: drift is caused by benign change constantly.
@@ -316,7 +320,7 @@ cabid ebpf script --output cabid-sensor.bt         # review, then run as root
 cabid ebpf parse sensor.log --output events.jsonl
 ```
 
-The bpftrace program in this repository has **never been executed against a live
+The bpftrace programs in this repository have **never been executed against a live
 kernel** in this environment. [docs/ebpf-sensor.md](docs/ebpf-sensor.md) states
 precisely what is and is not verified.
 
@@ -391,4 +395,4 @@ MIT. See LICENSE.
 
 ## Advanced research utilities
 
-Install the package and use `cabid-research --help` for SHA-256 file integrity snapshots, sensor-health hints, heuristic event correlation, local IOC matching, evidence explanations, static benchmark dashboards, and reproducibility manifests. See [advanced feature documentation](docs/advanced-features.md). These are research utilities, not production EDR controls.
+Install the package and use `cabid-research --help` for SHA-256 file integrity snapshots, sensor-health hints, heuristic event correlation, local IOC matching, evidence explanations, static benchmark dashboards, OS resource-counter probes, and reproducibility manifests with Git/dependency/kernel/hardware context. See [advanced feature documentation](docs/advanced-features.md). These are research utilities, not production EDR controls.

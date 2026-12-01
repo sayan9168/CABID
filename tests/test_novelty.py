@@ -1,6 +1,8 @@
 """Tests for baseline validation and drift tracking."""
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from cabid.baseline import build_profile
@@ -273,3 +275,43 @@ def test_drift_reports_flip_probability():
 def test_drift_states_its_limitations():
     report = drift(_profile(10), _sessions(5))
     assert any("not sequences" in item for item in report["limitations"])
+
+
+def test_reference_window_detects_change_hidden_by_a_current_fixed_baseline():
+    # The current sessions match the fitted baseline, so the fixed comparison is
+    # quiet. They differ completely from the preceding reference window.
+    current = _sessions(30, prefix="current", duration=60.0)
+    fixed = build_profile(current, minimum_sessions=3)
+    previous = _sessions(20, prefix="previous", duration=600.0)
+    report = drift(fixed, current, reference_sessions=previous)
+    assert report["comparison_mode"] == "fixed_baseline+reference_window"
+    assert report["drifted"] is True
+    assert [row for row in report["features"]
+            if row["comparison"] == "fixed_baseline"] == []
+    reference_features = [row for row in report["features"]
+                          if row["comparison"] == "reference_window"]
+    assert "event_rate_per_minute" in {row["feature"] for row in reference_features}
+    assert report["reference_window"]["session_count"] == 20
+    assert report["reference_window"]["profile_is_temporary"] is True
+    assert report["reference_window"]["applied"] is False
+    assert all(item.startswith("reference window:")
+               for item in report["suggestions"])
+
+
+def test_reference_window_is_quiet_for_matching_windows():
+    current = _sessions(20, prefix="current")
+    previous = _sessions(20, prefix="previous")
+    report = drift(build_profile(current, minimum_sessions=3), current,
+                   reference_sessions=previous)
+    assert report["drifted"] is False
+    assert report["reference_window"]["drifted"] is False
+    assert "fixed baseline or the reference window" in report["recommendation"]
+
+
+def test_reference_window_requires_enough_sessions_and_never_mutates_either_profile():
+    current = _sessions(5, prefix="current")
+    fixed = build_profile(current, minimum_sessions=3)
+    before = json.dumps(fixed, sort_keys=True)
+    with pytest.raises(NoveltyError, match="at least three"):
+        drift(fixed, current, reference_sessions=_sessions(2, prefix="previous"))
+    assert json.dumps(fixed, sort_keys=True) == before

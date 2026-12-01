@@ -136,9 +136,23 @@ The default 0.30 is a magnitude threshold, not a p-value. The report also return
 `ks_critical_value` so the statistic can be read against sampling noise for the
 number of sessions available. Both are needed: a p-value alone makes a large sample
 flag a trivial difference, and a magnitude alone ignores how much data is behind it.
-For deliberately gradual drift — small changes each window, each below threshold —
-the detection is late by design. Catching that needs a reference window rather than
-a fixed profile, which CABID does not yet do.
+For deliberately gradual drift, supply the preceding labelled window as a second
+reference (at least three non-empty sessions):
+
+```bash
+cabid drift-report baseline.json current/*.jsonl --reference previous/*.jsonl
+```
+
+CABID then runs **both** comparisons. Fixed-baseline features carry
+`comparison: fixed_baseline`; the immediately preceding window's features carry
+`comparison: reference_window`. The temporary reference profile and its own
+statistics appear under `reference_window`. Top-level `drifted` is true when
+either comparison moves, so a change cannot disappear merely because the other
+reference already resembles it. Neither profile is modified.
+
+A moving reference can normalise slow change; the fixed result is therefore
+retained rather than replaced. Both windows remain operator-labelled data, and a
+reference window is not a sliding self-updating production baseline.
 
 ## Limitations
 
@@ -151,8 +165,9 @@ a fixed profile, which CABID does not yet do.
   only in sequence is not detected here.
 - **Drift detection is retrospective.** It needs recently-collected benign-labelled
   sessions, so it fires after an operator has already noticed something.
-- **One verdict per window.** Drift spread gradually across many windows may stay
-  under the threshold at every step.
+- **Reference windows must be advanced deliberately.** `--reference` compares two
+  supplied windows; it does not automate rolling-window scheduling. Very small
+  per-window changes can still remain below the selected effect threshold.
 - **`rate_samples` is capped at 5,000 entries**, the most recent of which are kept,
   so a very long-lived profile's sample is a recency window rather than all history.
 

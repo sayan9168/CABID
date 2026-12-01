@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 from cabid.advanced import (
     correlate, fim_snapshot, fim_verify, intel_match, reproducibility_manifest,
@@ -55,10 +56,39 @@ def test_intel_exact_match_only(tmp_path):
 def test_repro_manifest_hashes_input(tmp_path):
     p = tmp_path / "input.jsonl"; p.write_text("{}\n")
     out = tmp_path / "manifest.json"
-    result = reproducibility_manifest([str(p)], str(out))
+    result = reproducibility_manifest([str(p)], str(out), project_root=tmp_path)
     assert len(result["inputs"][0]["sha256"]) == 64
     assert json.loads(out.read_text())["schema"] == "cabid-reproducibility/1"
+    assert result["git"] == {
+        "available": False, "reason": "project root is not a readable Git worktree"}
+    assert result["dependencies"]["lockfile_present"] is False
+    assert {"release", "config_available", "config_sources"} <= result["kernel"].keys()
+    assert result["hardware"]["logical_cpu_count"] >= 1
+    assert result["created_utc"].endswith("+00:00")
 
+
+def test_repro_manifest_captures_git_and_dependency_file_state(tmp_path):
+    source = tmp_path / "source"; source.mkdir()
+    (source / "pyproject.toml").write_text("[project]\nname='demo'\nversion='1'\n")
+    (source / "uv.lock").write_text("version = 1\n")
+    event = tmp_path / "events.jsonl"; event.write_text("{}\n")
+    result = reproducibility_manifest([str(event)], str(tmp_path / "out.json"),
+                                      project_root=source)
+    hashes = {Path(row["path"]).name: row["sha256"] for row in
+              result["dependencies"]["dependency_files"]}
+    assert set(hashes) == {"pyproject.toml", "uv.lock"}
+    assert all(len(value) == 64 for value in hashes.values())
+    assert result["dependencies"]["lockfile_present"] is True
+    assert any(row["name"].lower() == "cabid" for row in
+               result["dependencies"]["installed_packages"])
+
+
+def test_repro_manifest_captures_repository_revision(tmp_path):
+    out = reproducibility_manifest(["pyproject.toml"], str(tmp_path / "manifest.json"),
+                                   project_root=Path(__file__).parent.parent)
+    assert out["git"]["available"] is True
+    assert len(out["git"]["commit"]) == 40
+    assert "tracked_files_modified" in out["git"]
 
 
 def test_network_attribution_only_uses_supplied_socket_metadata(tmp_path):
@@ -83,3 +113,8 @@ def test_performance_probe_reports_parse_rate(tmp_path):
     result = performance_probe(str(p))
     assert result["events"] == 1
     assert result["events_per_second"] > 0
+    counters = result["os_resource_counters"]
+    assert counters["user_cpu_seconds"] >= 0
+    assert counters["system_cpu_seconds"] >= 0
+    assert counters["peak_rss_kib"] > 0
+    assert "not hardware PMU" in result["counter_semantics"]

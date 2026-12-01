@@ -64,6 +64,11 @@ reported. Bars are a histogram of activity, **not a score**: a tall bar means a
 busy moment, and busy is not suspicious. Bins at or below half the median are
 faded, which makes gaps and bursts visible at a glance.
 
+The event-type buttons filter the histogram locally. One or several types can be
+selected together; **All events** clears the selection. The selected/total event
+count is always shown, each tooltip retains the unfiltered bin total, and an empty
+selection result is stated rather than drawn as a quiet-but-benign period.
+
 ### Filters
 
 A name-level rollup (pids and event counts per process name). Clicking a row jumps
@@ -75,9 +80,10 @@ to the graph filtered to that name, which is the fastest path from "what is this
 `graph_payload` in `cabid/server.py` does the work, so the browser receives a
 resolved structure rather than raw events plus instructions:
 
-- `nodes` — pid, name, event count, resolved parent, root flag
+- `nodes` — pid, name, event count, per-type activity, resolved parent, root flag
 - `edges` — parent → child with activity
-- `bins` — timestamped counts with a normalised share
+- `bins` — timestamped total and per-type counts with a normalised share
+- `event_types` — the available timeline filter values
 - `window` — start, end, duration
 - `truncated`, `node_count`, `rendered_nodes`
 
@@ -141,8 +147,9 @@ the browser.
   to show both.
 - **Truncation is real.** Past 400 processes the tree is partial. `truncated` is
   surfaced in the UI but the missing nodes are simply absent.
-- **The timeline is unweighted.** Every event counts as one, so a chatty heartbeat
-  looks as significant as a file write. Per-type filtering is not implemented.
+- **The timeline is unweighted.** Every selected event counts as one, so a chatty
+  heartbeat still looks as significant as a file write. Type filters isolate the
+  display; they do not re-score the analysis or assign severity weights.
 - **No drill-down to events from the graph.** Selecting a process shows counts, not
   the underlying events; the Events tab shows the raw input instead.
 - **Client state is per page load.** Collapsed subtrees, the selected process, and

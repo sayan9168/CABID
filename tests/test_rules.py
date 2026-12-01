@@ -59,6 +59,57 @@ def test_same_process_step_is_enforced():
     assert findings[0]["process_ids"] == [10]
 
 
+def repeated_write_rule(min_events=3, within=10):
+    return load_rules_from_dict({"rules": [{
+        "id": "exec-then-repeated-write",
+        "steps": [
+            {"event_type": "process_exec", "process_name": "worker"},
+            {"event_type": "file_write", "same_process": True,
+             "min_events": min_events, "within": within},
+        ],
+    }]})
+
+
+def test_sequence_min_events_requires_the_whole_group():
+    stream = events(
+        (1, "process_exec", 10, 1, "worker"),
+        (2, "file_write", 10, 1, "worker", "/tmp/a"),
+        (3, "file_write", 11, 1, "other", "/tmp/not-counted"),
+        (4, "file_write", 10, 1, "worker", "/tmp/b"),
+    )
+    assert evaluate_rules(stream, repeated_write_rule(3))["findings"] == []
+    stream.extend(events((5, "file_write", 10, 1, "worker", "/tmp/c")))
+    finding = evaluate_rules(stream, repeated_write_rule(3))["findings"][0]
+    assert finding["matched_steps"] == 2
+    assert finding["matched_event_count"] == 4
+    assert finding["step_event_counts"] == [1, 3]
+    assert finding["process_ids"] == [10]
+    assert [row["target"] for row in finding["evidence"]] == [
+        "", "/tmp/a", "/tmp/b", "/tmp/c"]
+
+
+def test_sequence_min_events_applies_within_to_every_repetition():
+    stream = events(
+        (1, "process_exec", 10, 1, "worker"),
+        (2, "file_write", 10, 1, "worker"),
+        (3, "file_write", 10, 1, "worker"),
+        (12, "file_write", 10, 1, "worker"),
+    )
+    assert evaluate_rules(stream, repeated_write_rule(3, within=10))["findings"] == []
+    # At exactly the inclusive boundary all three writes are usable.
+    stream[-1]["timestamp"] = 11.0
+    assert evaluate_rules(stream, repeated_write_rule(3, within=10))["finding_count"] == 1
+
+
+def test_count_filter_rejects_sequence_only_controls():
+    for key, value in (("min_events", 2), ("within", 5), ("same_process", True)):
+        with pytest.raises(RuleError, match="unknown keys"):
+            load_rules_from_dict({"rules": [{
+                "id": "bad-count", "kind": "count",
+                "filter": {"event_type": "process_start", key: value},
+            }]})
+
+
 def test_count_rule_reports_one_finding_per_burst():
     stream = events(*[(index, "process_start", 100 + index, 1, "svc") for index in range(20)])
     rules = [rule for rule in load_rules(None) if rule["id"] == "rapid-restart-loop"]

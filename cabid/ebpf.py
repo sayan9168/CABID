@@ -34,6 +34,7 @@ that does and does not establish.
 from __future__ import annotations
 
 import json
+import math
 import os
 import selectors
 import shutil
@@ -45,6 +46,7 @@ from pathlib import Path
 from typing import Iterable, Iterator
 
 SENSOR_FORMAT = "cabid-bpf/1"
+AGGREGATE_FORMAT = "cabid-bpf-aggregate/1"
 
 #: Field separator. A tab is not valid in a kernel path or comm, so it is safe.
 SEP = "\t"
@@ -100,6 +102,50 @@ tracepoint:syscalls:sys_enter_openat {
 tracepoint:syscalls:sys_enter_unlinkat {
     printf("unlink\t%llu\t%d\t%d\t%s\t%s\n",
            nsecs / 1000000000, pid, tid, comm, str(args->filename));
+}
+"""
+
+#: Opt-in high-rate health telemetry. Kernel maps aggregate each probe and the
+#: interval probe emits only six counters per second. This deliberately does not
+#: claim to replace the detailed event stream: pids, paths, and ancestry are not
+#: present in counters, so these records must never be expanded into fake events.
+BPFTRACE_AGGREGATE_SCRIPT = r"""
+/* CABID kernel sensor health counters -- cabid-bpf-aggregate/1 */
+BEGIN {
+    printf("cabid-bpf-aggregate/1\n");
+}
+
+tracepoint:sched:sched_process_exec { @exec_events = count(); }
+tracepoint:sched:sched_process_fork { @fork_events = count(); }
+tracepoint:sched:sched_process_exit { @exit_events = count(); }
+tracepoint:syscalls:sys_enter_connect { @connect_events = count(); }
+tracepoint:syscalls:sys_enter_openat {
+    if ((args->flags & 3) != 0 || (args->flags & 64) != 0 ||
+        (args->flags & 512) != 0 || (args->flags & 1024) != 0) {
+        @open_events = count();
+    }
+}
+tracepoint:syscalls:sys_enter_unlinkat { @unlink_events = count(); }
+
+interval:s:1 {
+    printf("aggregate\t%llu\texec\t%llu\n", nsecs / 1000000000, @exec_events);
+    printf("aggregate\t%llu\tfork\t%llu\n", nsecs / 1000000000, @fork_events);
+    printf("aggregate\t%llu\texit\t%llu\n", nsecs / 1000000000, @exit_events);
+    printf("aggregate\t%llu\tconnect\t%llu\n", nsecs / 1000000000, @connect_events);
+    printf("aggregate\t%llu\topen\t%llu\n", nsecs / 1000000000, @open_events);
+    printf("aggregate\t%llu\tunlink\t%llu\n", nsecs / 1000000000, @unlink_events);
+    clear(@exec_events); clear(@fork_events); clear(@exit_events);
+    clear(@connect_events); clear(@open_events); clear(@unlink_events);
+}
+
+/* Preserve a final partial interval instead of silently discarding its counts. */
+END {
+    printf("aggregate\t%llu\texec\t%llu\n", nsecs / 1000000000, @exec_events);
+    printf("aggregate\t%llu\tfork\t%llu\n", nsecs / 1000000000, @fork_events);
+    printf("aggregate\t%llu\texit\t%llu\n", nsecs / 1000000000, @exit_events);
+    printf("aggregate\t%llu\tconnect\t%llu\n", nsecs / 1000000000, @connect_events);
+    printf("aggregate\t%llu\topen\t%llu\n", nsecs / 1000000000, @open_events);
+    printf("aggregate\t%llu\tunlink\t%llu\n", nsecs / 1000000000, @unlink_events);
 }
 """
 
@@ -178,11 +224,12 @@ def _read_first(path: str) -> str | None:
     return text.splitlines()[0] if text else None
 
 
-def write_script(path: str | Path) -> Path:
-    """Materialize the sensor program so it can be reviewed before it is run."""
+def write_script(path: str | Path, *, aggregate: bool = False) -> Path:
+    """Materialize the detailed sensor or opt-in aggregate health program."""
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text(BPFTRACE_SCRIPT.lstrip("\n"), encoding="utf-8")
+    script = BPFTRACE_AGGREGATE_SCRIPT if aggregate else BPFTRACE_SCRIPT
+    destination.write_text(script.lstrip("\n"), encoding="utf-8")
     return destination
 
 
@@ -210,8 +257,8 @@ def parse_line(line: str, *, source: str = "ebpf") -> dict:
         timestamp = float(parts[1])
     except ValueError as exc:
         raise ParseError(f"{kind}: timestamp is not a number: {parts[1]!r}") from exc
-    if timestamp < 0:
-        raise ParseError(f"{kind}: timestamp must be non-negative")
+    if timestamp < 0 or not math.isfinite(timestamp):
+        raise ParseError(f"{kind}: timestamp must be finite and non-negative")
 
     if kind == "exec":
         pid = _int(parts[2], kind, "pid")
@@ -280,6 +327,67 @@ def parse_stream(lines: Iterable[str], *, source: str = "ebpf",
     for line in lines:
         try:
             yield parse_line(line, source=source)
+        except ParseError as exc:
+            if keep_errors:
+                yield {"error": str(exc), "line": line.rstrip("\n")[:500]}
+                continue
+            raise
+
+
+AGGREGATE_KINDS = {
+    "exec": "process_exec",
+    "fork": "process_start",
+    "exit": "process_exit",
+    "connect": "network_connect",
+    "open": "file_write_open",
+    "unlink": "file_write_unlink",
+}
+
+
+def parse_aggregate_line(line: str, *, source: str = "ebpf-aggregate") -> dict:
+    """Parse one kernel-map counter record, never as a normalized CABID event.
+
+    ``event_count`` is the number observed in one interval. ``event_type`` uses
+    explicit open/unlink labels so a caller cannot mistake this health telemetry
+    for ordinary event JSONL and silently double-count file activity.
+    """
+    stripped = line.rstrip("\n")
+    if not stripped.strip():
+        raise ParseError("empty line")
+    if stripped.strip() == AGGREGATE_FORMAT:
+        raise ParseError("format banner, not an aggregate record")
+    parts = stripped.split(SEP)
+    if len(parts) != 4 or parts[0] != "aggregate":
+        raise ParseError(f"aggregate expects 3 fields: {stripped!r}")
+    kind = parts[2]
+    if kind not in AGGREGATE_KINDS:
+        raise ParseError(f"unknown aggregate kind {kind!r} in {stripped!r}")
+    try:
+        timestamp = float(parts[1])
+    except ValueError as exc:
+        raise ParseError(f"aggregate timestamp is not a number: {parts[1]!r}") from exc
+    if timestamp < 0 or not math.isfinite(timestamp):
+        raise ParseError("aggregate timestamp must be finite and non-negative")
+    count = _int(parts[3], "aggregate", "event_count")
+    return {
+        "format": AGGREGATE_FORMAT,
+        "timestamp": timestamp,
+        "probe": kind,
+        "event_type": AGGREGATE_KINDS[kind],
+        "event_count": count,
+        "source": source,
+        "semantics": "kernel-map interval count; not an individual CABID event",
+    }
+
+
+def parse_aggregate_stream(lines: Iterable[str], *, source: str = "ebpf-aggregate",
+                           keep_errors: bool = False) -> Iterator[dict]:
+    """Yield aggregate records and optionally non-fatal parse failures."""
+    for line in lines:
+        if line.strip() == AGGREGATE_FORMAT:
+            continue
+        try:
+            yield parse_aggregate_line(line, source=source)
         except ParseError as exc:
             if keep_errors:
                 yield {"error": str(exc), "line": line.rstrip("\n")[:500]}

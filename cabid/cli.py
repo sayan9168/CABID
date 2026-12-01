@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 from . import __version__
@@ -29,15 +30,18 @@ from .detector import analyze, analyze_windows, explain_score, render_score_expl
 from .alerting import (
     CHANNELS as ALERT_CHANNELS,
     AlertError,
+    AlertState,
     load_state as load_alert_state,
     send as send_alerts,
     send_from_stream_report,
-    write_state as write_alert_state,
+    state_transaction as alert_state_transaction,
 )
 from .ebpf import (
+    AGGREGATE_FORMAT as SENSOR_AGGREGATE_FORMAT,
     capabilities as sensor_capabilities,
     capture as capture_sensor,
     SensorError,
+    parse_aggregate_stream as parse_sensor_aggregate_stream,
     parse_stream as parse_sensor_stream,
     write_script as write_sensor_script,
 )
@@ -334,12 +338,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "ebpf",
         help="kernel sensor: check capability, emit the probe program, parse its output")
     ebpf.add_argument("action", nargs="?", default="check",
-                      choices=("check", "script", "parse", "capture"))
+                      choices=("check", "script", "parse", "aggregate-parse", "capture"))
     ebpf.add_argument("input", nargs="?", help="sensor output file (for 'parse')")
     ebpf.add_argument("--output", "-o", help="write the script or normalized JSONL here")
     ebpf.add_argument("--bpftrace", default="bpftrace", help="path to the bpftrace binary")
     ebpf.add_argument("--keep-errors", action="store_true",
                       help="record unparseable lines instead of stopping")
+    ebpf.add_argument("--aggregate", action="store_true",
+                      help="with 'script', emit kernel-map interval counters instead of detailed events")
     ebpf.add_argument("--report", help="write a parse summary as JSON")
     ebpf.add_argument("--duration", type=float, default=30.0,
                       help="capture duration in seconds (capture action; max 3600)")
@@ -409,6 +415,8 @@ def _build_parser() -> argparse.ArgumentParser:
     drf.add_argument("inputs", nargs="+", help="recent benign JSONL sessions")
     drf.add_argument("--threshold", type=float, default=0.30)
     drf.add_argument("--novelty-cutoff", type=float, default=0.25)
+    drf.add_argument("--reference", nargs="+", metavar="JSONL",
+                     help="previous benign window (3+ sessions) to compare as well as the fixed baseline")
     drf.add_argument("--output", "-o", help="write the drift report as JSON")
 
     calib = sub.add_parser(
@@ -515,6 +523,9 @@ def _load_analyze_events(args) -> tuple[list[dict], dict]:
 
 
 def _cmd_ebpf(args) -> int:
+    if args.aggregate and args.action != "script":
+        print("error: --aggregate is only valid with the 'script' action", file=sys.stderr)
+        return 2
     if args.action == "capture":
         if not args.output:
             print("error: --output is required for 'capture'", file=sys.stderr)
@@ -540,9 +551,14 @@ def _cmd_ebpf(args) -> int:
         if not args.output:
             print("error: --output is required for 'script'", file=sys.stderr)
             return 2
-        path = write_sensor_script(args.output)
-        print(json.dumps({"script": str(path), "format": "cabid-bpf/1"}, indent=2))
+        path = write_sensor_script(args.output, aggregate=args.aggregate)
+        print(json.dumps({"script": str(path),
+                          "format": SENSOR_AGGREGATE_FORMAT if args.aggregate else "cabid-bpf/1",
+                          "semantics": ("interval health counters, not normalized events"
+                                        if args.aggregate else "detailed event stream")}, indent=2))
         return 0
+    if args.action == "aggregate-parse":
+        return _cmd_ebpf_aggregate_parse(args)
     if not args.input:
         print("error: an input file is required for 'parse'", file=sys.stderr)
         return 2
@@ -593,6 +609,55 @@ def _cmd_ebpf(args) -> int:
     return 0
 
 
+def _cmd_ebpf_aggregate_parse(args) -> int:
+    if not args.input:
+        print("error: an input file is required for 'aggregate-parse'", file=sys.stderr)
+        return 2
+    source = Path(args.input)
+    try:
+        lines = source.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    records, errors = [], []
+    for item in parse_sensor_aggregate_stream(lines, keep_errors=True):
+        if "error" in item:
+            errors.append(item)
+        else:
+            records.append(item)
+    totals: dict[str, int] = {}
+    for record in records:
+        kind = record["event_type"]
+        totals[kind] = totals.get(kind, 0) + int(record["event_count"])
+    summary = {
+        "format": "cabid-bpf-aggregate-parse/1",
+        "input": str(source),
+        "lines": len(lines),
+        "records": len(records),
+        "intervals": len({record["timestamp"] for record in records}),
+        "event_count_totals": dict(sorted(totals.items())),
+        "parse_errors": len(errors),
+        "error_examples": errors[:5],
+        "semantics": "interval health counters only; do not pass this output to cabid analyze",
+    }
+    if args.output:
+        destination = Path(args.output)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with destination.open("w", encoding="utf-8") as handle:
+            for record in records:
+                handle.write(json.dumps(record, sort_keys=True) + "\n")
+        summary["output"] = str(destination)
+    if args.report:
+        report_path = Path(args.report)
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n",
+                               encoding="utf-8")
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    if errors and not args.keep_errors:
+        return 1
+    return 0
+
+
 def _cmd_alert(args) -> int:
     reports = []
     for raw in args.reports:
@@ -606,27 +671,33 @@ def _cmd_alert(args) -> int:
             print(f"error: {path}: report must be a JSON object", file=sys.stderr)
             return 1
         reports.append(payload)
-    try:
-        state = load_alert_state(args.state) if args.state else None
-    except AlertError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
 
-    common = dict(channel=args.channel, host=args.host, minimum=args.minimum,
-                  quiet_seconds=args.quiet_seconds, state=state,
-                  max_per_run=args.max_per_run, dashboard_url=args.dashboard_url,
-                  email_from=args.email_from, email_to=args.email_to,
-                  smtp_host=args.smtp_host, smtp_port=args.smtp_port,
-                  smtp_user=args.smtp_user, smtp_tls=not args.no_tls)
     try:
-        if args.send:
+        initial_state = (AlertState() if args.state and args.send
+                         else load_alert_state(args.state) if args.state else AlertState())
+        # A real send holds the sidecar lock over loading, delivery and saving.
+        # Dry runs may inspect persisted state but never modify it on disk.
+        context = (alert_state_transaction(args.state)
+                   if args.state and args.send else nullcontext(initial_state))
+        with context as state:
+            common = dict(
+                channel=args.channel, host=args.host, minimum=args.minimum,
+                quiet_seconds=args.quiet_seconds, state=state,
+                max_per_run=args.max_per_run, dashboard_url=args.dashboard_url,
+                email_from=args.email_from, email_to=args.email_to,
+                smtp_host=args.smtp_host, smtp_port=args.smtp_port,
+                smtp_user=args.smtp_user, smtp_tls=not args.no_tls)
             receipts = []
             for report in reports:
+                # Dry run is the default so a first integration cannot page anyone.
+                # The same in-memory state is shared across the batch either way,
+                # making max_per_run and dedup run-scoped even without --state.
                 if "windows_scored" in report:
-                    receipts.append(send_from_stream_report(report, **common))
+                    receipts.append(send_from_stream_report(
+                        report, dry_run=not args.send, **common))
                 else:
-                    receipts.append(send_alerts([report], **common))
-                common["state"] = state
+                    receipts.append(send_alerts(
+                        [report], dry_run=not args.send, **common))
             receipt = receipts[0] if len(receipts) == 1 else {
                 "format": "cabid-alert-receipt/1",
                 "aggregate": True,
@@ -634,31 +705,12 @@ def _cmd_alert(args) -> int:
                 "sent": sum(item.get("sent", 0) for item in receipts),
                 "channel": args.channel,
             }
-        else:
-            # Dry run is the default so a first integration cannot page anyone. It
-            # previews the exact payload and still exercises suppression.
-            batched = []
-            for report in reports:
-                if "windows_scored" in report:
-                    batched.append(send_from_stream_report(
-                        report, dry_run=True, **common))
-                else:
-                    batched.append(send_alerts([report], dry_run=True, **common))
-                common["state"] = state
-            receipt = batched[0] if len(batched) == 1 else {
-                "format": "cabid-alert-receipt/1",
-                "aggregate": True,
-                "receipts": batched,
-                "sent": sum(item.get("sent", 0) for item in batched),
-                "channel": args.channel,
-                "dry_run": True,
-            }
-    except AlertError as exc:
+            if not args.send and len(receipts) != 1:
+                receipt["dry_run"] = True
+    except (AlertError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
-    if args.state and state is not None and args.send:
-        write_alert_state(state, args.state)
     text = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
     if args.output:
         destination = Path(args.output)
@@ -740,8 +792,11 @@ def _cmd_drift_report(args) -> int:
     try:
         profile = load_profile(args.profile)
         sessions = [(Path(raw).name, read_jsonl(raw)) for raw in args.inputs]
+        reference = ([(Path(raw).name, read_jsonl(raw)) for raw in args.reference]
+                     if args.reference else None)
         report = drift_report(profile, sessions, threshold=args.threshold,
-                              novelty_cutoff=args.novelty_cutoff)
+                              novelty_cutoff=args.novelty_cutoff,
+                              reference_sessions=reference)
     except (NoveltyError, EventError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

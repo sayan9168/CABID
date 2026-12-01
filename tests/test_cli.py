@@ -718,6 +718,32 @@ def test_drift_report_cli_detects_a_rate_change(tmp_path, capsys):
     assert "not about intent" in report["drift_is_not_an_attack_signal"]
 
 
+def test_drift_report_cli_accepts_a_reference_window(tmp_path, capsys):
+    from cabid.baseline import build_profile, write_profile
+
+    current_sessions = _make_sessions(12, prefix="current", duration=60.0)
+    profile_path = write_profile(build_profile(current_sessions, minimum_sessions=3),
+                                 tmp_path / "profile.json")
+    current_paths = []
+    for name, events in current_sessions:
+        path = tmp_path / f"{name}.jsonl"
+        path.write_text("\n".join(json.dumps(event) for event in events) + "\n",
+                        encoding="utf-8")
+        current_paths.append(str(path))
+    reference_paths = []
+    for name, events in _make_sessions(5, prefix="reference", duration=600.0):
+        path = tmp_path / f"{name}.jsonl"
+        path.write_text("\n".join(json.dumps(event) for event in events) + "\n",
+                        encoding="utf-8")
+        reference_paths.append(str(path))
+    assert main(["drift-report", str(profile_path), *current_paths,
+                 "--reference", *reference_paths]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["comparison_mode"] == "fixed_baseline+reference_window"
+    assert report["reference_window"]["drifted"] is True
+    assert any(row["comparison"] == "reference_window" for row in report["features"])
+
+
 def test_analyze_stream_cli_reports_throughput(tmp_path, capsys):
 
     source = tmp_path / "stream.jsonl"
@@ -814,6 +840,23 @@ def test_alert_cli_defaults_to_a_dry_run(tmp_path, capsys, monkeypatch):
     assert "HIGH_RISK" in receipt["preview"][0]["text"]
 
 
+def test_alert_cli_applies_one_budget_across_a_report_batch(tmp_path, capsys):
+    reports = []
+    for index in range(4):
+        path = tmp_path / f"r{index}.json"
+        path.write_text(json.dumps({
+            "status": "HIGH_RISK", "anomaly_score": 0.9,
+            "reasons": [{"code": f"distinct-{index}"}],
+        }), encoding="utf-8")
+        reports.append(str(path))
+    assert main(["alert", *reports, "--channel", "slack", "--max-per-run", "2"]) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["aggregate"] is True
+    assert receipt["sent"] == 2
+    assert sum(item["suppressed"]["run_budget_exhausted"]
+               for item in receipt["receipts"]) == 2
+
+
 def test_alert_cli_rejects_an_unknown_report_file(tmp_path, capsys):
     assert main(["alert", str(tmp_path / "absent.json"), "--channel", "slack"]) == 1
     assert "error" in capsys.readouterr().err
@@ -904,6 +947,33 @@ def test_ebpf_cli_writes_the_script(tmp_path, capsys):
     assert main(["ebpf", "script", "--output", str(output)]) == 0
     assert "sched_process_exec" in output.read_text(encoding="utf-8")
     capsys.readouterr()
+
+
+def test_ebpf_cli_writes_and_parses_aggregate_health_stream(tmp_path, capsys):
+    script = tmp_path / "aggregate.bt"
+    assert main(["ebpf", "script", "--aggregate", "--output", str(script)]) == 0
+    manifest = json.loads(capsys.readouterr().out)
+    assert manifest["format"] == "cabid-bpf-aggregate/1"
+    assert "not normalized events" in manifest["semantics"]
+    assert "@exec_events = count()" in script.read_text()
+
+    source = tmp_path / "aggregate.log"
+    source.write_text("cabid-bpf-aggregate/1\n"
+                      "aggregate\t1\texec\t2\naggregate\t1\topen\t4\n"
+                      "aggregate\t2\texec\t3\n", encoding="utf-8")
+    output = tmp_path / "counters.jsonl"
+    assert main(["ebpf", "aggregate-parse", str(source), "--output", str(output)]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["records"] == 3
+    assert summary["intervals"] == 2
+    assert summary["event_count_totals"] == {"file_write_open": 4, "process_exec": 5}
+    assert "do not pass" in summary["semantics"]
+    assert len(output.read_text().splitlines()) == 3
+
+
+def test_ebpf_cli_rejects_aggregate_flag_outside_script(capsys):
+    assert main(["ebpf", "check", "--aggregate"]) == 2
+    assert "only valid" in capsys.readouterr().err
 
 
 def test_ebpf_cli_script_requires_an_output_path(capsys):

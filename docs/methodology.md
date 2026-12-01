@@ -12,7 +12,7 @@ sessions, a telemetry-aware detector will reduce false-safe classifications unde
 event loss compared with an otherwise identical detector that ignores completeness,
 without materially reducing recall on complete telemetry. This remains untested.
 
-## Scoring model (v0.7.0)
+## Scoring model (unchanged since v0.7.0; CABID v0.10.0)
 
 The anomaly score is a normalised weighted sum of five transparent components:
 
@@ -61,14 +61,14 @@ alongside every verdict, so a reader can audit why a stream scored as it did.
    clock skew, and adversarial mimicry.
 
 ## Current status
-CABID v0.7.0 is an alpha research prototype. On top of the v0.6.0 surfaces it
-widens auditd coverage, adds container scoping and clock-skew estimation, and
-integrates with Sigma and STIX. It still has no validated real-world benchmark,
-calibrated thresholds, complete kernel telemetry sensor, or verified novelty
-claim. Synthetic benchmark metrics are not operational IDS results. Rules, tree
-findings, container scopes, and Sigma imports are deliberately outside the
-weighted score, so the headline number remains comparable across v0.4.0–v0.7.0 for
-the same configuration.
+CABID v0.10.0 remains an alpha research prototype. It now includes auditd and
+procfs collection, unverified bpftrace programs, threshold calibration, public
+ADFA-LD and live-host benchmark harnesses, baseline validation/drift, and the
+analysis surfaces listed in the README. The published ADFA-LD result is deliberately
+unfavourable and is not evidence of modern enterprise efficacy. Synthetic benchmark
+metrics are not operational IDS results. Rules, tree findings, container scopes,
+and Sigma imports remain outside the weighted score, preserving the scoring model
+introduced before these surfaces for the same configuration.
 
 ### The one scoring change in v0.7.0
 
@@ -86,10 +86,14 @@ comparison across that boundary should re-run both sides.
 
 An honest list, because a missing benchmark is not a detail:
 
-- **No real-host benchmark.** Every number in the repository comes from synthetic
-  fixtures. Precision, recall, and false-positive rate against real enterprise
-  telemetry are unmeasured.
-- **No calibrated thresholds.** `suspicious` and `high` are hand-set defaults.
-- **No sensor.** CABID reads logs; it does not collect kernel events.
+- **No published modern enterprise result.** `benchmark-host` can produce local
+  measurements and ADFA-LD is a real public corpus, but neither supplies a current,
+  representative enterprise evaluation. Useful precision/recall/FPR remains unknown.
+- **Shipped thresholds remain hand-set.** `cabid calibrate` can derive site-specific
+  thresholds from enough labelled benign sessions; those derived values are not the
+  defaults and cannot repair a score with poor class separation.
+- **Kernel programs are not live-verified.** Procfs and auditd collection are real;
+  the detailed and aggregate bpftrace programs still need compilation, attachment,
+  loss, and overhead validation on each target kernel.
 - **No validated novelty claim.** Baseline novelty is a heuristic distance, not a
   statistically validated detector, and it depends entirely on operator labels.

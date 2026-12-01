@@ -6,23 +6,23 @@ the repository, not for CI.
 ## The gate
 
 Everything below assumes `main` is green on the `tests` workflow: pyflakes, mypy,
-349+ tests, and the 90% coverage floor. If that is not true, stop.
+the complete test suite, and the 90% coverage floor. If that is not true, stop.
 
     make check          # exactly what CI enforces
     make smoke          # end-to-end CLI, including Sigma import and STIX export
 
 ## 1. Bump the version in three places
 
-    cabid/__init__.py     __version__ = "0.9.0"
-    pyproject.toml        version = "0.9.0"
-    README.md             "alpha prototype (v0.9.0)"
+    cabid/__init__.py     __version__ = "X.Y.Z"
+    pyproject.toml        version = "X.Y.Z"
+    README.md             "alpha prototype (vX.Y.Z)"
 
 The publish workflow checks that the release tag matches
 `cabid/__init__.py`; a mismatch fails the build before anything is uploaded.
 
 ## 2. Update CHANGELOG.md
 
-Move `## [Unreleased]` to `## [0.9.0] — YYYY-MM-DD`. Keep the existing shape:
+Move `## [Unreleased]` to `## [X.Y.Z] — YYYY-MM-DD`. Keep the existing shape:
 `Added` / `Changed` / `Fixed`, and say plainly when a change affects a score or a
 report's status. A reader comparing two reports must be able to find out why they
 differ.
@@ -30,12 +30,12 @@ differ.
 ## 3. Merge, then tag
 
     git checkout main && git pull
-    git tag -a v0.9.0 -m "CABID v0.9.0"
-    git push origin v0.9.0
-    gh release create v0.9.0 --title "CABID v0.9.0" --notes-file /tmp/notes.md
+    git tag -a vX.Y.Z -m "CABID vX.Y.Z"
+    git push origin vX.Y.Z
+    gh release create vX.Y.Z --title "CABID vX.Y.Z" --notes-file /tmp/notes.md
 
 The release notes should repeat the honest status line: alpha prototype,
-heuristics not probabilities, no real-host benchmark.
+heuristics not probabilities, and no published modern enterprise detection result.
 
 ## 4. PyPI trusted publishing — one-time setup
 
@@ -66,8 +66,8 @@ real publisher and later releases need no further setup.
 
 ## 5. Verify
 
-    pip download cabid==0.9.0 --no-deps -d /tmp/check
-    python -m venv /tmp/v && /tmp/v/bin/pip install cabid==0.8.0
+    pip download cabid==X.Y.Z --no-deps -d /tmp/check
+    python -m venv /tmp/v && /tmp/v/bin/pip install cabid==X.Y.Z
     /tmp/v/bin/cabid --version
     /tmp/v/bin/python -m cabid --version
 

@@ -10,12 +10,16 @@ from __future__ import annotations
 import pytest
 
 from cabid.ebpf import (
+    AGGREGATE_FORMAT,
+    BPFTRACE_AGGREGATE_SCRIPT,
     BPFTRACE_SCRIPT,
     FIELD_COUNTS,
     SENSOR_FORMAT,
     ParseError,
     SensorError,
     capabilities,
+    parse_aggregate_line,
+    parse_aggregate_stream,
     parse_line,
     parse_stream,
     run,
@@ -103,6 +107,18 @@ def test_write_script_materializes_reviewable_text(tmp_path):
     text = path.read_text(encoding="utf-8")
     assert text.startswith("/* CABID kernel sensor")
     assert "tracepoint:sched:sched_process_exec" in text
+
+
+def test_aggregate_script_uses_maps_intervals_and_a_final_flush(tmp_path):
+    assert AGGREGATE_FORMAT in BPFTRACE_AGGREGATE_SCRIPT
+    assert "interval:s:1" in BPFTRACE_AGGREGATE_SCRIPT
+    assert "END {" in BPFTRACE_AGGREGATE_SCRIPT
+    for name in ("exec", "fork", "exit", "connect", "open", "unlink"):
+        assert f"@{name}_events = count()" in BPFTRACE_AGGREGATE_SCRIPT
+        assert f"clear(@{name}_events)" in BPFTRACE_AGGREGATE_SCRIPT
+    assert BPFTRACE_AGGREGATE_SCRIPT.count("{") == BPFTRACE_AGGREGATE_SCRIPT.count("}")
+    path = write_script(tmp_path / "aggregate.bt", aggregate=True)
+    assert path.read_text() == BPFTRACE_AGGREGATE_SCRIPT.lstrip("\n")
 
 
 # ------------------------------------------------------------------- parser ----
@@ -198,6 +214,43 @@ def test_parse_line_keeps_trailing_newline_out_of_fields():
 def test_parse_line_tolerates_paths_with_spaces():
     event = parse_line("open\t1760000003\t4242\t4242\tbash\t/tmp/a b/c d")
     assert event["target"] == "/tmp/a b/c d"
+
+
+# ---------------------------------------------------------- aggregate parser ----
+
+def test_parse_aggregate_line_keeps_counts_distinct_from_events():
+    record = parse_aggregate_line("aggregate\t1760000000\topen\t42")
+    assert record["format"] == AGGREGATE_FORMAT
+    assert record["event_type"] == "file_write_open"
+    assert record["event_count"] == 42
+    assert "not an individual CABID event" in record["semantics"]
+    assert "process_id" not in record
+
+
+def test_parse_aggregate_stream_skips_banner_and_can_keep_errors():
+    lines = [AGGREGATE_FORMAT, "aggregate\t1\texec\t2", "broken",
+             "aggregate\t1\tfork\t3"]
+    items = list(parse_aggregate_stream(lines, keep_errors=True))
+    assert [item["event_count"] for item in items if "event_count" in item] == [2, 3]
+    assert sum("error" in item for item in items) == 1
+
+
+@pytest.mark.parametrize("line", [
+    "aggregate\tnope\texec\t1",
+    "aggregate\tNaN\texec\t1",
+    "aggregate\tinf\texec\t1",
+    "aggregate\t1\tunknown\t1",
+    "aggregate\t1\texec\t-1",
+    "aggregate\t1\texec",
+])
+def test_parse_aggregate_rejects_bad_records(line):
+    with pytest.raises(ParseError):
+        parse_aggregate_line(line)
+
+
+def test_normal_parser_does_not_accept_aggregate_records_as_events():
+    with pytest.raises(ParseError, match="unknown probe kind"):
+        parse_line("aggregate\t1\texec\t2")
 
 
 # ------------------------------------------------------------------- stream ----
