@@ -5,6 +5,7 @@ Every test uses a fake transport; nothing here touches the network.
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -20,6 +21,7 @@ from cabid.alerting import (
     send_from_stream_report,
     severity_of,
     should_alert,
+    state_transaction,
     write_state,
 )
 
@@ -327,6 +329,36 @@ def test_load_state_rejects_broken_json(tmp_path):
 def test_state_from_dict_rejects_non_object():
     with pytest.raises(AlertError):
         AlertState.from_dict([])  # type: ignore[arg-type]
+
+
+def test_state_transaction_prevents_concurrent_lost_updates(tmp_path):
+    path = tmp_path / "shared" / "alert-state.json"
+
+    def increment(index):
+        with state_transaction(path) as state:
+            # This read/modify/write cycle used to lose updates when two senders
+            # loaded the same state before either one wrote it back.
+            state.total_sent += 1
+            state.counts[str(index)] = 1
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(increment, range(24)))
+    saved = load_state(path)
+    assert saved.total_sent == 24
+    assert len(saved.counts) == 24
+    assert path.with_name(path.name + ".lock").exists()
+    assert not list(path.parent.glob("*.tmp"))
+
+
+def test_state_transaction_does_not_overwrite_after_an_error(tmp_path):
+    path = write_state(AlertState(total_sent=7), tmp_path / "state.json")
+    before = path.read_bytes()
+    with pytest.raises(RuntimeError, match="stop"):
+        with state_transaction(path) as state:
+            state.total_sent = 99
+            raise RuntimeError("stop")
+    assert path.read_bytes() == before
+    assert load_state(path).total_sent == 7
 
 
 # --------------------------------------------------------------- stream ----

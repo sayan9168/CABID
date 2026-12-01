@@ -34,6 +34,12 @@ _STEP_KEYS = {
     "event_type", "process_name", "executable", "target", "same_process",
     "parent_executable", "within", "min_events",
 }
+# Sequence-only controls must not be accepted in a count filter and then ignored.
+# ``parent_executable`` is meaningful for both kinds; timing and multiplicity on a
+# count rule belong to its top-level ``window`` and ``min_count`` fields.
+_COUNT_FILTER_KEYS = {
+    "event_type", "process_name", "executable", "target", "parent_executable",
+}
 _RULE_KEYS = {"id", "title", "description", "severity", "kind", "steps", "filter",
               "window", "min_count", "max_matches", "mitre", "enabled"}
 _RULE_FILE_KEYS = {"$schema", "format", "name", "description", "rules", "provenance"}
@@ -134,7 +140,8 @@ def _validate_rule(raw: dict, index: int) -> dict:
             raise RuleError(f"rule {rule_id}: count rules use 'filter', not 'steps'")
         if not isinstance(raw.get("filter"), dict):
             raise RuleError(f"rule {rule_id}: count rules need a 'filter' object")
-        rule["filter"] = _validate_filter(dict(raw["filter"]), f"rule {rule_id} filter", _STEP_KEYS)
+        rule["filter"] = _validate_filter(
+            dict(raw["filter"]), f"rule {rule_id} filter", _COUNT_FILTER_KEYS)
         try:
             window = float(raw.get("window", 60))
         except (TypeError, ValueError) as exc:
@@ -287,34 +294,44 @@ def _match_sequence(events: list[dict], rule: dict,
         if not _matches(events[start], steps[0], by_pid):
             continue
         anchor_pid = events[start]["process_id"]
-        indices = [start]
+        # Keep one representative (the last event) per step for timing the next
+        # step, plus the complete groups for evidence. With no min_events this is
+        # exactly the old one-event-per-step behaviour.
+        step_groups: list[list[int]] = [[start]]
+        representatives = [start]
         last_timestamp = float(events[start]["timestamp"])
         failed = False
         for step in steps[1:]:
-            found = None
-            cursor = indices[-1] + 1
+            needed = step.get("min_events", 1)
+            found: list[int] = []
+            cursor = representatives[-1] + 1
             while cursor < len(events):
                 candidate = events[cursor]
                 gap = float(candidate["timestamp"]) - last_timestamp
+                # Every event in a repeated step must be inside the bound from the
+                # previous step. Sorting makes all later candidates farther away.
                 if "within" in step and gap > step["within"]:
                     break
                 if step.get("same_process") and candidate["process_id"] != anchor_pid:
                     cursor += 1
                     continue
                 if _matches(candidate, step, by_pid):
-                    found = cursor
-                    break
+                    found.append(cursor)
+                    if len(found) >= needed:
+                        break
                 cursor += 1
-            if found is None:
+            if len(found) < needed:
                 failed = True
                 break
-            indices.append(found)
-            last_timestamp = float(events[found]["timestamp"])
+            step_groups.append(found)
+            representatives.append(found[-1])
+            last_timestamp = float(events[found[-1]]["timestamp"])
         if failed:
             continue
-        if matches and matches[-1]["matched_steps"] == len(indices) and \
+        if matches and matches[-1]["matched_steps"] == len(step_groups) and \
                 abs(matches[-1]["start_timestamp"] - float(events[start]["timestamp"])) < 1e-6:
             continue
+        evidence_indices = [index for group in step_groups for index in group]
         matches.append({
             "rule_id": rule["id"],
             "kind": "sequence",
@@ -322,11 +339,13 @@ def _match_sequence(events: list[dict], rule: dict,
             "title": rule["title"],
             "description": rule["description"],
             "mitre": rule["mitre"],
-            "matched_steps": len(indices),
+            "matched_steps": len(step_groups),
+            "matched_event_count": len(evidence_indices),
+            "step_event_counts": [len(group) for group in step_groups],
             "start_timestamp": round(float(events[start]["timestamp"]), 6),
             "duration_seconds": round(last_timestamp - float(events[start]["timestamp"]), 6),
-            "process_ids": sorted({events[index]["process_id"] for index in indices}),
-            "evidence": _evidence(events, indices),
+            "process_ids": sorted({events[index]["process_id"] for index in evidence_indices}),
+            "evidence": _evidence(events, evidence_indices),
         })
         if len(matches) >= rule.get("max_matches", MAX_MATCHES_PER_RULE):
             break

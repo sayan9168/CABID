@@ -216,6 +216,38 @@ def test_graph_payload_bins_cover_the_window():
     assert all(0.0 <= bin_["share"] <= 1.0 for bin_ in graph["bins"])
 
 
+def test_graph_payload_preserves_per_type_timeline_counts():
+    from cabid.server import graph_payload
+
+    events = _graph_events(12)
+    for index, event in enumerate(events):
+        event["event_type"] = ("heartbeat", "file_write", "network_connect")[index % 3]
+    graph = graph_payload(events, max_bins=4)
+    assert graph["event_types"] == ["file_write", "heartbeat", "network_connect"]
+    assert sum(sum(bin_["types"].values()) for bin_ in graph["bins"]) == len(events)
+    for bin_ in graph["bins"]:
+        assert sum(bin_["types"].values()) == bin_["count"]
+    totals = {}
+    for bin_ in graph["bins"]:
+        for kind, count in bin_["types"].items():
+            totals[kind] = totals.get(kind, 0) + count
+    assert totals == {"heartbeat": 4, "file_write": 4, "network_connect": 4}
+    assert all(set(node["event_types"]) <= set(graph["event_types"])
+               for node in graph["nodes"])
+
+
+def test_dashboard_has_accessible_event_type_timeline_filters(live_server):
+    status, body = call(f"{live_server}/")
+    assert status == 200
+    page = body.decode()
+    assert 'id="timeline-type-filter"' in page
+    assert "filter timeline by event type" in page
+    assert "timelineFilters" in page and "timelineBinCount" in page
+    # A filtered report must not have its kept/total receipt overwritten by the
+    # config digest (a previous duplicate assignment hid it).
+    assert page.count('$("digest").textContent = report.config_digest') == 0
+
+
 def test_graph_payload_caps_nodes_and_reports_truncation():
     from cabid.server import graph_payload
 

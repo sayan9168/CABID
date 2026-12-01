@@ -7,6 +7,65 @@ All notable changes to CABID are documented here. The format follows
 > **Status:** alpha research prototype. Minor versions may change scoring
 > behaviour; every report carries a `config_digest` so results remain traceable.
 
+## [0.10.0] — 2026-12-01
+
+Completion pass over the explicitly marked software gaps. The changes make several
+previous placeholders operational, while keeping health counters, model drift, and
+attack verdicts as distinct concepts.
+
+### Added
+
+- **Repeated sequence steps** (`rules.min_events`). A non-initial sequence step can
+  now require N matching events, with `same_process` and an inclusive `within`
+  bound applied to every repetition. Findings add `matched_event_count` and
+  `step_event_counts`; all repeated events are retained as evidence up to the
+  existing evidence cap. Sequence-only controls in a count filter are now rejected
+  rather than accepted and ignored.
+- **Reference-window drift** (`cabid drift-report --reference`). Compare the recent
+  window with both the fixed baseline and at least three sessions from a preceding
+  labelled window. Every feature names its comparison, and the temporary reference
+  report is exposed separately. Neither profile is modified automatically.
+- **Fuller reproducibility manifests** (`cabid-research reproduce`). Records Git
+  commit/branch/tracked-dirty state, installed distributions, hashes of dependency
+  manifests and lockfiles, readable kernel-config hashes, perf access, and static
+  hardware identity. `--project-root` selects the source tree; unavailable metadata
+  is explicit. `performance-probe` now reports Linux `getrusage` deltas for CPU,
+  faults, block I/O, context switches, and peak RSS around parsing.
+- **Dashboard event-type filtering**. `/api/graph` returns per-type counts for each
+  bin and process. The timeline supports accessible multi-type filters, selected /
+  total counts, and an explicit zero-match message without another API request.
+- **Concurrent alert-state transactions**. Real sends using `--state` hold a
+  sidecar `flock` across load → delivery → save, and state replacement is atomic
+  with mode `0600`. The whole report batch shares one dedup/budget state, including
+  dry runs, so each file cannot spend a fresh run budget.
+- **BPF-map health aggregation** (`cabid ebpf script --aggregate` and
+  `cabid ebpf aggregate-parse`). An opt-in program aggregates six probe families in
+  kernel maps and emits interval counters plus a final partial interval. The parser
+  reports counts and intervals without fabricating pids, paths, or CABID events.
+
+### Fixed
+
+- Dry-run alert previews now consume the same run budget as real previews/sends.
+- The dashboard no longer overwrites a filtered report's kept/total event receipt
+  with its config digest.
+- Sensor parsers reject NaN and infinite timestamps rather than allowing values
+  that cannot be ordered or serialized safely.
+- Documentation no longer claims there is no host-benchmark framework; it now
+  distinguishes the available framework from the still-missing published modern
+  enterprise result.
+
+### Verified / not verified
+
+- Verified locally: **869 passing tests**, pyflakes, mypy, **91% branch coverage**
+  (existing 90% floor), dashboard JavaScript syntax, wheel/sdist build, isolated
+  wheel execution, and end-to-end CLI smoke tests.
+- **Not verified:** neither the detailed nor aggregate bpftrace program was compiled
+  or attached to a live kernel. The aggregate mode's throughput and loss behaviour
+  therefore remain unmeasured. Dashboard layout was not browser-automated.
+- Reference-window thresholds remain operator-selected effect sizes, not p-values
+  or proof of compromise. OS resource counters are not hardware PMU measurements,
+  and a reproducibility manifest is not a hermetic rebuild.
+
 ## [0.9.0] — 2026-11-20
 
 Five features, all in service of one question: *what does this deployment

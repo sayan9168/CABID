@@ -101,6 +101,9 @@
               transition:opacity .1s}
   .timeline i:hover{opacity:1;background:var(--accent)}
   .timeline i.quiet{opacity:.22}
+  .type-filter{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 12px}
+  .type-filter button{padding:4px 9px;font-size:.75rem;color:var(--muted)}
+  .type-filter button[aria-pressed="true"]{color:var(--ink);border-color:var(--accent);background:#16233a}
   .axis{display:flex;justify-content:space-between;color:var(--muted);font-size:.7rem;
         font-family:var(--mono)}
   .detail{background:var(--panel-2);border:1px solid var(--line);border-radius:11px;
@@ -234,7 +237,6 @@ function renderVerdict(report) {
   $("digest").textContent = filter && filter.active
     ? `filtered: ${filter.events_out}/${filter.events_in} events`
     : (report.config_digest ? "config " + String(report.config_digest).slice(0, 12) : "no report");
-  $("digest").textContent = report.config_digest ? "config " + String(report.config_digest).slice(0, 12) : "no report";
   renderTab(activeTab());
 }
 
@@ -405,6 +407,7 @@ function renderTab(tab) {
 
 let graphData = null;      // last /api/graph payload
 let graphFilters = {query: "", minimum: 0, lockView: false};
+const timelineFilters = new Set();
 let selectedPid = null;
 const collapsed = new Set();
 
@@ -567,6 +570,8 @@ function showNodeDetail(pid) {
   if (!node) { container.innerHTML = '<h3>Selected process</h3><div class="empty">gone</div>'; return; }
   const children = (graph.nodes || []).filter((candidate) => candidate.parent === pid);
   const parent = (graph.nodes || []).find((candidate) => candidate.pid === node.parent);
+  const activity = Object.entries(node.event_types || {})
+    .map(([kind, count]) => `${esc(kind)}: ${esc(count)}`).join(" · ") || "no activity";
   container.innerHTML = `<h3>Selected process</h3>
     <div class="metrics" style="margin:0 0 8px">
       <div class="metric"><span>Process</span><strong style="font-size:1rem">${esc(node.name)}</strong></div>
@@ -575,11 +580,17 @@ function showNodeDetail(pid) {
       <div class="metric"><span>Children</span><strong>${children.length}</strong></div>
     </div>
     <p class="hint">Parent: ${parent ? `<code>${esc(parent.name)}</code> (${esc(parent.pid)})` :
-      "not observed in this window"}</p>
+      "not observed in this window"}<br>Activity: ${activity}</p>
     ${children.length ? "<table><tr><th>Child</th><th>PID</th><th>Events</th></tr>" +
       children.map((child) => `<tr><td>${esc(child.name)}</td><td>${esc(child.pid)}</td>` +
         `<td>${esc(child.events)}</td></tr>`).join("") + "</table>"
       : '<p class="hint">No observed children.</p>'}`;
+}
+
+function timelineBinCount(bin) {
+  if (!timelineFilters.size) return Number(bin.count || 0);
+  return [...timelineFilters].reduce((total, kind) =>
+    total + Number((bin.types || {})[kind] || 0), 0);
 }
 
 function renderTimelineTab() {
@@ -591,16 +602,28 @@ function renderTimelineTab() {
   const graph = graphData;
   const bins = graph.bins || [];
   if (!bins.length) { pane.innerHTML = '<div class="empty">No events in this window.</div>'; return; }
-  const peak = Math.max(...bins.map((bin) => bin.count));
-  const median = [...bins.map((bin) => bin.count)].sort((a, b) => a - b)[Math.floor(bins.length / 2)];
+  const kinds = graph.event_types || [];
+  const counts = bins.map(timelineBinCount);
+  const peak = Math.max(...counts);
+  const median = [...counts].sort((a, b) => a - b)[Math.floor(bins.length / 2)];
+  const selectedTotal = counts.reduce((sum, count) => sum + count, 0);
+  const allTotal = bins.reduce((sum, bin) => sum + Number(bin.count || 0), 0);
   const bars = bins.map((bin, index) => {
-    const height = Math.max(2, (bin.count / (peak || 1)) * 100);
-    const quiet = bin.count <= median / 2;
+    const count = counts[index];
+    const height = Math.max(2, (count / (peak || 1)) * 100);
+    const quiet = count <= median / 2;
+    const suffix = timelineFilters.size ? ` of ${bin.count} total` : "";
     return `<i class="${quiet ? "quiet" : ""}" style="height:${height.toFixed(1)}%"
-      title="bin ${index} · ${new Date(bin.start * 1000).toISOString()} · ${bin.count} event(s)"></i>`;
+      title="bin ${index} · ${new Date(bin.start * 1000).toISOString()} · ${count} selected event(s)${suffix}"></i>`;
   }).join("");
   const format = (stamp) => new Date(stamp * 1000).toISOString().replace("T", " ").replace(".000Z", "Z");
+  const typeButtons = kinds.map((kind) => `<button type="button" data-type="${esc(kind)}"
+    aria-pressed="${timelineFilters.has(kind)}">${esc(kind)}</button>`).join("");
   pane.innerHTML = `
+    <div class="type-filter" id="timeline-type-filter" aria-label="filter timeline by event type">
+      <button type="button" data-type="" aria-pressed="${timelineFilters.size === 0}">All events</button>
+      ${typeButtons}
+    </div>
     <div class="timeline" role="img" aria-label="event density over time">${bars}</div>
     <div class="axis"><span>${esc(format(graph.window.start))}</span>
       <span>${esc(format(graph.window.end))}</span></div>
@@ -609,9 +632,20 @@ function renderTimelineTab() {
       <div class="metric"><span>Bins</span><strong>${bins.length}</strong></div>
       <div class="metric"><span>Peak bin</span><strong>${peak}</strong></div>
       <div class="metric"><span>Median bin</span><strong>${median}</strong></div>
+      <div class="metric"><span>Selected events</span><strong>${selectedTotal} / ${allTotal}</strong></div>
     </div>
-    <p class="hint">Bars show event density per bin, not a score. A tall bar is activity, and
-      activity alone is not a finding. Faded bars are at or below half the median.</p>`;
+    <p class="hint">Bars show event density per bin, not a score. Select one or more event types to
+      isolate activity; selecting none includes every event. Faded bars are at or below half the median.</p>
+    ${timelineFilters.size && selectedTotal === 0 ? '<p class="warn">No events match this type selection.</p>' : ""}`;
+  $("timeline-type-filter").querySelectorAll("button[data-type]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const kind = button.dataset.type;
+      if (!kind) timelineFilters.clear();
+      else if (timelineFilters.has(kind)) timelineFilters.delete(kind);
+      else timelineFilters.add(kind);
+      renderTimelineTab();
+    });
+  });
 }
 
 function renderFilterTab() {
@@ -658,6 +692,7 @@ async function buildGraph() {
       method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
     });
     selectedPid = null;
+    timelineFilters.clear();
     collapsed.clear();
     document.querySelectorAll(".tabs button").forEach((other) =>
       other.setAttribute("aria-selected", String(other.dataset.tab === "graph")));

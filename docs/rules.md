@@ -45,11 +45,25 @@ An ordered chain. Each step may filter on `event_type`, `process_name`,
 
 | Step key | Meaning |
 | --- | --- |
-| `within` | max seconds between the *previous* matched step and this one |
+| `within` | max seconds between the *previous* matched step and every event in this one (inclusive) |
 | `same_process` | require the same `process_id` as the first step |
-| `min_events` | reserved; not yet used for matching |
+| `min_events` | require N matching events for this step (default 1); the last one advances the sequence |
 
 A sequence needs at least two steps. Step 1 cannot set `within` or `min_events`.
+For example, this matches only after three writes by the exec'd process, all within
+ten seconds of that exec:
+
+```json
+{"steps": [
+  {"event_type": "process_exec", "process_name": "worker"},
+  {"event_type": "file_write", "same_process": true, "min_events": 3, "within": 10}
+]}
+```
+
+Events belonging to another pid do not satisfy a `same_process` repetition. A
+finding's `matched_steps` still counts rule steps, while `matched_event_count` and
+`step_event_counts` show the repetitions; evidence includes the repeated events,
+subject to the existing evidence cap.
 
 ### `count`
 
@@ -79,6 +93,9 @@ Unknown keys are rejected at file, rule, and step level. IDs must match
 `[a-z0-9][a-z0-9_-]{1,63}`, severity must be `low`/`medium`/`high`/`critical`,
 event types must be supported, `window`/`within` must be positive, and duplicate
 IDs are rejected. Invalid files exit `2` rather than silently skipping.
+`within`, `same_process`, and `min_events` are sequence-only: count rules must use
+their top-level `window` and `min_count`. Previously accepted sequence-only keys in
+a count filter are now rejected instead of being silently ignored.
 
 Rules with `"enabled": false` are dropped after validation (so a broken disabled
 rule still fails loudly).

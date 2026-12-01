@@ -8,12 +8,15 @@ from __future__ import annotations
 import argparse
 import hashlib
 import html
+import importlib.metadata
 import json
 import os
 import platform
+import subprocess
 import sys
 import time
 from collections import Counter, defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -224,16 +227,131 @@ table{border-collapse:collapse;width:100%}td,th{padding:.7rem;border-bottom:1px 
     Path(output).write_text(page, encoding="utf-8")
 
 
-def reproducibility_manifest(inputs: Iterable[str], output: str) -> dict[str, Any]:
+def _run_git(root: Path, *arguments: str) -> str | None:
+    """Read local Git metadata without making failure fatal to a manifest.
+
+    Input files need not live in a repository, and a source archive may not have
+    Git installed. Both cases are represented explicitly instead of producing a
+    made-up revision or aborting an otherwise useful environment record.
+    """
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(root), *arguments], capture_output=True, text=True,
+            timeout=5, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if completed.returncode != 0:
+        return None
+    return completed.stdout.strip()
+
+
+def _git_state(root: Path) -> dict[str, Any]:
+    repository = _run_git(root, "rev-parse", "--show-toplevel")
+    if not repository:
+        return {"available": False, "reason": "project root is not a readable Git worktree"}
+    revision = _run_git(root, "rev-parse", "HEAD")
+    branch = _run_git(root, "symbolic-ref", "--quiet", "--short", "HEAD") or "DETACHED"
+    status = _run_git(root, "status", "--porcelain", "--untracked-files=no")
+    return {
+        "available": revision is not None,
+        "root": repository,
+        "commit": revision,
+        "branch": branch,
+        # Untracked files do not change the source revision and are deliberately
+        # excluded; modified tracked files are essential reproduction context.
+        "tracked_files_modified": bool(status),
+    }
+
+
+def _dependency_state(root: Path) -> dict[str, Any]:
+    packages: list[dict[str, str]] = []
+    for distribution in importlib.metadata.distributions():
+        name = distribution.metadata["Name"]
+        version = distribution.version
+        if name and version:
+            packages.append({"name": name, "version": version})
+    packages.sort(key=lambda item: (item["name"].lower(), item["version"]))
+
+    # Hash every conventional dependency manifest actually present. There is no
+    # preferred filename invented here: pyproject alone is not called a lockfile.
+    names = ("pyproject.toml", "requirements.txt", "requirements-dev.txt",
+             "poetry.lock", "uv.lock", "Pipfile.lock", "pdm.lock")
+    files: list[dict[str, Any]] = []
+    for name in names:
+        path = root / name
+        if path.is_file():
+            try:
+                files.append({"path": str(path.resolve()), "sha256": _sha256(path),
+                              "size": path.stat().st_size})
+            except OSError as exc:
+                files.append({"path": str(path), "error": str(exc)})
+    return {"installed_packages": packages, "dependency_files": files,
+            "lockfile_present": any(Path(item["path"]).name in {
+                "poetry.lock", "uv.lock", "Pipfile.lock", "pdm.lock"}
+                for item in files)}
+
+
+def _read_small(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()[:4096]
+    except OSError:
+        return None
+
+
+def _kernel_state() -> dict[str, Any]:
+    release = platform.release()
+    sources: list[dict[str, Any]] = []
+    for path in (Path("/proc/config.gz"), Path("/boot") / f"config-{release}"):
+        if not path.is_file():
+            continue
+        try:
+            sources.append({"path": str(path), "sha256": _sha256(path),
+                            "size": path.stat().st_size})
+        except OSError as exc:
+            sources.append({"path": str(path), "error": str(exc)})
+    return {"release": release, "version": platform.version(),
+            "config_available": any("sha256" in item for item in sources),
+            "config_sources": sources,
+            "perf_event_paranoid": _read_small(Path("/proc/sys/kernel/perf_event_paranoid"))}
+
+
+def _hardware_state() -> dict[str, Any]:
+    try:
+        page_size: int | None = int(os.sysconf("SC_PAGE_SIZE"))
+    except (AttributeError, OSError, ValueError):
+        page_size = None
+    return {"machine": platform.machine(), "processor": platform.processor(),
+            "architecture": platform.architecture()[0],
+            "logical_cpu_count": os.cpu_count(), "page_size": page_size,
+            "note": "Static host identity only; PMU cycles/cache counters require a measured workload."}
+
+
+def reproducibility_manifest(inputs: Iterable[str], output: str, *,
+                             project_root: str | Path | None = None) -> dict[str, Any]:
     files = []
     for name in inputs:
         path = Path(name).resolve(strict=True)
         if not path.is_file():
             raise ValueError(f"not a file: {name}")
         files.append({"path": str(path), "size": path.stat().st_size, "sha256": _sha256(path)})
-    result = {"schema": "cabid-reproducibility/1", "python": sys.version,
-              "platform": platform.platform(), "inputs": files,
-              "limitations": ["Does not capture Git commit, dependency lock state, kernel config, or hardware counters."]}
+    root = Path(project_root or Path.cwd()).resolve()
+    result = {
+        "schema": "cabid-reproducibility/1",
+        "created_utc": datetime.now(timezone.utc).isoformat(),
+        "python": {"version": sys.version, "implementation": platform.python_implementation(),
+                   "executable": sys.executable},
+        "platform": platform.platform(),
+        "inputs": files,
+        "git": _git_state(root),
+        "dependencies": _dependency_state(root),
+        "kernel": _kernel_state(),
+        "hardware": _hardware_state(),
+        "limitations": [
+            "This records source and environment state; it is not a hermetic rebuild or proof of input authenticity.",
+            "A dirty tracked worktree means the commit alone is insufficient; preserve a patch with this manifest.",
+            "No hardware PMU events are measured while hashing inputs; performance-probe records OS resource counters around parsing.",
+        ],
+    }
     _write(result, output)
     return result
 
@@ -303,20 +421,37 @@ def robustness_audit(input_path: str, max_line_bytes: int = 1024 * 1024) -> dict
 
 
 def performance_probe(input_path: str) -> dict[str, Any]:
-    """Measure JSONL parsing throughput and Python peak traced allocation."""
+    """Measure parsing throughput, memory, and OS resource-counter deltas."""
+    import resource
     import tracemalloc
+
+    before = resource.getrusage(resource.RUSAGE_SELF)
     started = time.perf_counter()
     tracemalloc.start()
     rows = _jsonl(input_path)
     elapsed = max(time.perf_counter() - started, 1e-9)
     _current, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
+    after = resource.getrusage(resource.RUSAGE_SELF)
+    counters = {
+        "user_cpu_seconds": round(after.ru_utime - before.ru_utime, 6),
+        "system_cpu_seconds": round(after.ru_stime - before.ru_stime, 6),
+        "minor_page_faults": after.ru_minflt - before.ru_minflt,
+        "major_page_faults": after.ru_majflt - before.ru_majflt,
+        "input_block_operations": after.ru_inblock - before.ru_inblock,
+        "output_block_operations": after.ru_oublock - before.ru_oublock,
+        "voluntary_context_switches": after.ru_nvcsw - before.ru_nvcsw,
+        "involuntary_context_switches": after.ru_nivcsw - before.ru_nivcsw,
+        "peak_rss_kib": after.ru_maxrss,
+    }
     size = Path(input_path).stat().st_size
     return {"schema": "cabid-performance-probe/1", "events": len(rows),
             "input_bytes": size, "elapsed_seconds": round(elapsed, 6),
             "events_per_second": round(len(rows) / elapsed, 2),
             "mb_per_second": round(size / (1024 * 1024) / elapsed, 3),
             "python_peak_traced_bytes": peak,
+            "os_resource_counters": counters,
+            "counter_semantics": "Linux getrusage deltas for this parser process, not hardware PMU events.",
             "note": "Measures JSONL parsing in this Python process only, not kernel sensor overhead or end-to-end detection latency."}
 
 
@@ -331,6 +466,7 @@ def main(argv: list[str] | None = None) -> int:
     exp = sub.add_parser("explain"); exp.add_argument("report")
     dash = sub.add_parser("benchmark-dashboard"); dash.add_argument("input"); dash.add_argument("-o", "--output", required=True)
     repro = sub.add_parser("reproduce"); repro.add_argument("inputs", nargs="+"); repro.add_argument("-o", "--output", required=True)
+    repro.add_argument("--project-root", help="source tree used for Git and dependency metadata (default: cwd)")
     net = sub.add_parser("network-attribution"); net.add_argument("input")
     robust = sub.add_parser("robustness-audit"); robust.add_argument("input"); robust.add_argument("--max-line-bytes", type=int, default=1024 * 1024)
     perf = sub.add_parser("performance-probe"); perf.add_argument("input")
@@ -343,7 +479,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.action == "intel-match": _write(intel_match(args.input, args.indicators), None)
         elif args.action == "explain": _write(explain(args.report), None)
         elif args.action == "benchmark-dashboard": benchmark_dashboard(args.input, args.output); print(f"wrote {args.output}")
-        elif args.action == "reproduce": _write(reproducibility_manifest(args.inputs, args.output), None)
+        elif args.action == "reproduce": _write(reproducibility_manifest(
+            args.inputs, args.output, project_root=args.project_root), None)
         elif args.action == "network-attribution": _write(network_attribution(args.input), None)
         elif args.action == "robustness-audit": _write(robustness_audit(args.input, args.max_line_bytes), None)
         elif args.action == "performance-probe": _write(performance_probe(args.input), None)

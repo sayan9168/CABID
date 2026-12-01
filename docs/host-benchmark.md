@@ -7,10 +7,10 @@ from synthetic fixtures (`cabid benchmark`) or a 2013 syscall corpus
 
 ## The gap it fills
 
-The [limitations](limitations.md) state plainly: there is no real-host benchmark,
-and precision/recall/FPR against real enterprise telemetry are unknown. This
-command is the framework for producing those numbers, on your own host, with
-your own labels.
+The [limitations](limitations.md) distinguish having this framework from having a
+published enterprise result: precision/recall/FPR against modern enterprise
+telemetry remain unknown. This command produces defensible local numbers on your
+own host, with your own labels; it does not manufacture a representative corpus.
 
 ## Workflow
 

@@ -9,6 +9,7 @@ BIN    := $(VENV)/bin
 PY     := $(BIN)/python
 PIP    := $(BIN)/pip
 CABID  := $(BIN)/cabid
+RESEARCH := $(BIN)/cabid-research
 COV_MIN ?= 90
 IMAGE  ?= cabid:dev
 
@@ -39,7 +40,7 @@ coverage: install ## run tests under coverage and enforce the floor
 	@echo "coverage: at or above $(COV_MIN)%"
 
 lint: install ## pyflakes
-	$(BIN)/pyflakes cabid tests
+	$(BIN)/pyflakes cabid tests tools
 
 types: install ## mypy
 	$(BIN)/mypy cabid
@@ -67,6 +68,14 @@ smoke: install ## end-to-end CLI smoke test over the bundled datasets
 	$(CABID) graph datasets/synthetic/tree-example.jsonl -f graphml -o /tmp/cabid-smoke.graphml
 	$(CABID) history --db /tmp/cabid-smoke-history.sqlite3 --stats -f json \
 		> /tmp/cabid-smoke-history.json
+	$(CABID) ebpf script --aggregate -o /tmp/cabid-smoke-counters.bt \
+		> /tmp/cabid-smoke-counters-script.json
+	printf 'cabid-bpf-aggregate/1\naggregate\t1\texec\t2\naggregate\t1\topen\t4\n' \
+		> /tmp/cabid-smoke-counters.log
+	$(CABID) ebpf aggregate-parse /tmp/cabid-smoke-counters.log \
+		-o /tmp/cabid-smoke-counters.jsonl > /tmp/cabid-smoke-counters-summary.json
+	$(RESEARCH) reproduce datasets/synthetic/example.jsonl --project-root . \
+		-o /tmp/cabid-smoke-reproduce.json > /tmp/cabid-smoke-reproduce.stdout.json
 	@echo "smoke: ok"
 
 build: install ## build sdist and wheel

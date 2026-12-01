@@ -11,6 +11,11 @@ cabid ebpf script --output cabid-sensor.bt        # review the program
 bpftrace cabid-sensor.bt | tee sensor.log         # manual capture (as root)
 cabid ebpf parse sensor.log --output events.jsonl # normalize
 
+# Optional high-rate health counters (not detection events):
+cabid ebpf script --aggregate --output cabid-counters.bt
+bpftrace cabid-counters.bt | tee counter.log       # manual capture (as root)
+cabid ebpf aggregate-parse counter.log --output counters.jsonl
+
 # Or use a bounded capture session:
 cabid ebpf capture --duration 30 --output events.jsonl \
     --raw-output sensor.log --report capture-report.json
@@ -38,7 +43,7 @@ So, precisely, what is established and what is not:
 
 | Established | Not established |
 | --- | --- |
-| The parser handles the documented output format correctly (33 tests). | That the bpftrace program compiles on any given kernel. |
+| Both parsers handle their documented output formats in unit tests. | That either bpftrace program compiles on any given kernel. |
 | Parsed output normalizes into valid CABID events. | That the probes fire with the field values assumed. |
 | The capability check detects each prerequisite independently. | That throughput is adequate under real load. |
 | End-to-end format handling from script text to JSONL. | That the sensor is stable over hours. |
@@ -93,6 +98,29 @@ unlink	1760000004	4242	4242	bash	/tmp/x
 Line-oriented text rather than a binary struct dump, deliberately: it survives
 bpftrace upgrades, can be captured with `tee`, replayed offline, and tested without a
 kernel.
+
+## Optional kernel-map health aggregation
+
+`script --aggregate` emits a separate `cabid-bpf-aggregate/1` program. Each probe
+increments a BPF-map `count()` and a one-second interval prints six counters, then
+clears them. An `END` block prints the final partial interval. This bounds userspace
+text volume on a busy host while retaining an explicit liveness signal (zero-count
+records are still emitted).
+
+```
+cabid-bpf-aggregate/1
+aggregate	1760000000	exec	12
+aggregate	1760000000	fork	10
+aggregate	1760000000	open	84
+```
+
+`aggregate-parse` validates these records and reports per-type totals and interval
+counts. Open and unlink remain distinct (`file_write_open`, `file_write_unlink`) to
+avoid double-counting ambiguity. **Aggregate output is health telemetry, not CABID
+event JSONL**: it has no pids, paths, targets, or ancestry and must not be passed to
+`cabid analyze`. The detailed sensor remains the mode for detection. Like the
+original program, this new script has been checked structurally and through parser
+tests here, not compiled or attached to a live kernel.
 
 ## The parser refuses to guess
 
@@ -157,9 +185,10 @@ since its output normalizes to ordinary CABID events.
 - **`comm` is truncated to 16 bytes by the kernel.** A process name longer than that
   is already truncated before CABID sees it; the original name is unrecoverable.
 - **No address for network events**, no file-read telemetry, no payloads.
-- **No ring-buffer or map aggregation.** Output is plain stdio text, so very high
-  event rates on a busy host will lose events in the pipe rather than buffering them.
-  For a truly high-rate host, add a `BPF_MAP`-based aggregation step — not implemented.
+- **Detailed output remains plain stdio text.** Very high detailed-event rates can
+  still overwhelm a pipe. The opt-in map-aggregate mode bounds counter output, but
+  intentionally sacrifices event-level detail and is for sensor health only. Actual
+  userspace/kernel loss counters and throughput must still be measured on the host.
 - **Overhead is unmeasured.** No benchmark was run, because the sensor could not be
   run.
 - **Complement, not replacement.** `/proc` polling and auditd remain supported and
@@ -169,6 +198,6 @@ since its output normalizes to ordinary CABID events.
 
 | Path | Purpose |
 | --- | --- |
-| `cabid/ebpf.py` | bpftrace program, capability check, strict parser. |
-| `cabid ebpf check\|script\|parse` | CLI. |
-| `tests/test_ebpf.py` | 33 tests over the format and capability logic; none execute bpftrace. |
+| `cabid/ebpf.py` | Detailed and aggregate bpftrace programs, capability check, strict parsers. |
+| `cabid ebpf check\|script\|parse\|aggregate-parse` | CLI. |
+| `tests/test_ebpf.py` | Format and capability tests; none attaches to a live kernel. |

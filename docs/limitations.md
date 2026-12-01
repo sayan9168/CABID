@@ -3,7 +3,9 @@
 - CABID analyzes supplied JSONL. It ships a kernel sensor *program* and a parser,
   but it does not install one, and the shipped bpftrace program has **never been
   executed against a live kernel** in this repository. See
-  [ebpf-sensor.md](ebpf-sensor.md) for exactly what is and is not verified.
+  [ebpf-sensor.md](ebpf-sensor.md) for exactly what is and is not verified. The
+  optional map-aggregate program is likewise parser/structure tested only; its
+  counters are health telemetry and cannot replace detailed detection events.
 - **The real-world benchmark does not flatter CABID.** On ADFA-LD it reports a
   95.3% false-positive rate and an anomaly-score AUC of 0.356 (below chance) with the
   telemetry gate disabled. Those numbers are published because a benchmark that only
@@ -16,8 +18,10 @@
   sound baseline can still be defeated by activity that resembles it.
 - Fleet aggregation reads reports; it does not collect them. Silent hosts are
   reported but cannot be diagnosed from the report that does not exist.
-- Alert suppression is per-process unless state is persisted, and the state file has
-  no locking. Two concurrent notifiers sharing one state file can both deliver.
+- Alert suppression resets between invocations unless state is persisted. Real sends
+  with `--state` use a sidecar flock and atomic replacement across load → send →
+  save, preventing local lost updates. That does not coordinate separate hosts,
+  non-CABID writers, or filesystems with unreliable lock semantics.
 - Streaming windows split causal chains. A chain spanning a window boundary may be
   missed, and per-window verdicts are weaker evidence than one session verdict.
 - The score is a transparent heuristic, not a probability or a claim of malware
@@ -101,10 +105,12 @@
   human, not another round of `suspend_process`.
 - **The executor has only ever been run against pids the test suite owns.** It has
   never contained anything on a real host.
-- **There is no real-host benchmark.** Every published number comes from synthetic
-  fixtures in `datasets/synthetic/`. Precision, recall, and FPR against real
-  enterprise telemetry are unknown. A green synthetic benchmark tells you the code
-  works, not that the detection does.
+- **No enterprise real-host result is published in this repository.** The
+  `benchmark-host` framework can collect and score labelled live-host sessions, and
+  ADFA-LD supplies a public syscall-corpus result, but neither establishes precision,
+  recall, or FPR on a modern enterprise workload. Run `benchmark-host` with your own
+  defensible labels; a green synthetic benchmark tells you the code works, not that
+  the detection does.
 - Test only on systems and logs you own or are authorized to analyze. The sample
   dataset uses the reserved `.invalid` domain.
 - `cabid hunt` scans a whole file in memory with a glob matcher. It is a triage

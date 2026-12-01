@@ -156,17 +156,22 @@ def graph_payload(events: list[dict], *, max_nodes: int = 400,
     partial tree as if it were whole is the failure mode worth avoiding.
     """
     if not events:
-        return {"nodes": [], "edges": [], "bins": [], "truncated": False,
-                "node_count": 0, "edge_count": 0, "notes": ["no events to graph"]}
+        return {"nodes": [], "edges": [], "bins": [], "event_types": [],
+                "truncated": False, "node_count": 0, "edge_count": 0,
+                "notes": ["no events to graph"]}
 
     parents: dict[int, int] = {}
     labels: dict[int, str] = {}
     activity: dict[int, int] = {}
+    node_types: dict[int, dict[str, int]] = {}
     for event in events:
         pid = event["process_id"]
+        kind = str(event["event_type"])
         name = str(event.get("process_name") or "unknown")
         labels.setdefault(pid, name)
         activity[pid] = activity.get(pid, 0) + 1
+        per_node = node_types.setdefault(pid, {})
+        per_node[kind] = per_node.get(kind, 0) + 1
         ppid = event.get("parent_process_id") or 0
         if ppid and ppid != pid:
             parents.setdefault(pid, int(ppid))
@@ -175,6 +180,7 @@ def graph_payload(events: list[dict], *, max_nodes: int = 400,
     truncated = len(activity) > max_nodes
     keep = {pid for pid, _count in sorted(activity.items(), key=lambda item: -item[1])[:max_nodes]}
     nodes = [{"pid": pid, "name": labels.get(pid, "unknown"), "events": count,
+              "event_types": dict(sorted(node_types.get(pid, {}).items())),
               "parent": parents.get(pid), "is_root": pid not in parents}
              for pid, count in sorted(activity.items(), key=lambda item: -item[1])
              if pid in keep]
@@ -188,11 +194,17 @@ def graph_payload(events: list[dict], *, max_nodes: int = 400,
     bin_count = min(max_bins, max(1, len(events)))
     width = span / bin_count
     counts = [0] * bin_count
-    for stamp in stamps:
+    type_counts: list[dict[str, int]] = [{} for _ in range(bin_count)]
+    for event in events:
+        stamp = float(event["timestamp"])
+        kind = str(event["event_type"])
         index = min(bin_count - 1, int((stamp - low) / width))
         counts[index] += 1
+        per_bin = type_counts[index]
+        per_bin[kind] = per_bin.get(kind, 0) + 1
     peak = max(counts) if counts else 0
     bins = [{"start": round(low + index * width, 3), "count": count,
+             "types": dict(sorted(type_counts[index].items())),
              "share": round(count / peak, 6) if peak else 0.0}
             for index, count in enumerate(counts)]
 
@@ -200,6 +212,7 @@ def graph_payload(events: list[dict], *, max_nodes: int = 400,
         "nodes": nodes,
         "edges": edges,
         "bins": bins,
+        "event_types": sorted({str(event["event_type"]) for event in events}),
         "window": {"start": low, "end": high, "seconds": round(span, 3)},
         "truncated": truncated,
         "node_count": len(activity),
